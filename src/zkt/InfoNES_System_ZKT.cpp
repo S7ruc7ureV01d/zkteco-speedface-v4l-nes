@@ -25,7 +25,6 @@
 
 #include "../InfoNES.h"
 #include "../InfoNES_System.h"
-#include "../InfoNES_pAPU.h"
 
 /*-------------------------------------------------------------------*/
 /*  ROM image file information                                       */
@@ -112,6 +111,7 @@ static void fb_init(void)
     }
 }
 
+
 /* Transfer the contents of work frame on the screen. WorkFrame is a
  * 256x240 buffer of already-resolved RGB565 pixels. Rotated 90
  * degrees and scaled into the 480x800 portrait panel, same transform
@@ -120,6 +120,133 @@ static void fb_init(void)
  * frame (InfoNES_Wait() runs once per scanline - far too often for a
  * frame-rate throttle). */
 static struct timespec next_frame_ts = {0, 0};
+
+/* Touch zone geometry constants - shared by draw_touch_labels() below
+ * (which draws them) and touch_zone_bit() further down (which uses
+ * the identical thresholds to decide what a touch in each spot
+ * means), so the two can never drift out of alignment with each
+ * other. */
+#define TOUCH_TX_MID 400
+/* D-pad's local vertical center in touch space - matches where
+ * draw_touch_labels() actually draws the D-pad row on screen (see
+ * vy_row_mid there): with the ty->vy inversion, a small ty is near
+ * the bottom of the screen, so this is deliberately low (not the
+ * touch surface's true vertical midpoint) to keep the D-pad's
+ * clickable zone lined up with its bottom-clustered labels. */
+#define TOUCH_TY_MID 90
+#define TOUCH_RING_KEYCODE 12
+
+#define TOUCH_SELECT_HALF_W 90
+#define TOUCH_SELECT_Y_THRESHOLD 350
+
+/* PAD1 bit layout (see InfoNES.h): A=0, B=1, Select=2, Start=3,
+ * Up=4, Down=5, Left=6, Right=7. */
+#define PAD_BIT_A     0
+#define PAD_BIT_B     1
+#define PAD_BIT_SELECT 2
+#define PAD_BIT_START 3
+#define PAD_BIT_UP    4
+#define PAD_BIT_DOWN  5
+#define PAD_BIT_LEFT  6
+#define PAD_BIT_RIGHT 7
+
+/* ---- Touch control labels - same technique as fbDOOM's
+ * i_video_fbdev.c: a tiny 3x5 bitmap font drawn straight into the
+ * final rotated framebuffer (not into InfoNES's own 256x240 buffer),
+ * so labels stay a fixed on-screen size/position regardless of what's
+ * rendering underneath. Positions are derived from fb.xres/fb.yres
+ * directly (not from touch-axis coordinates - fbDOOM's own experience
+ * was that deriving label position from touch geometry drifts out of
+ * alignment with actual screen pixels). ---- */
+struct glyph3x5 { char c; unsigned char rows[5]; };
+static const struct glyph3x5 touch_font[] = {
+    { '^', { 0x2, 0x7, 0x2, 0x2, 0x2 } }, /* up */
+    { 'v', { 0x2, 0x2, 0x2, 0x7, 0x2 } }, /* down */
+    { '<', { 0x1, 0x3, 0x7, 0x3, 0x1 } }, /* left */
+    { '>', { 0x4, 0x6, 0x7, 0x6, 0x4 } }, /* right */
+    { 'A', { 0x2, 0x5, 0x7, 0x5, 0x5 } },
+    { 'B', { 0x6, 0x5, 0x6, 0x5, 0x6 } },
+    { 'S', { 0x7, 0x4, 0x7, 0x1, 0x7 } }, /* select */
+};
+#define TOUCH_LABEL_SCALE 6
+#define TOUCH_LABEL_PAD 24
+
+/* vx/vy is the landscape-space (as touch coordinates are reported)
+ * top-left anchor of the glyph - converts each lit glyph pixel into
+ * native framebuffer coordinates with the same 90-degree rotation
+ * InfoNES_LoadFrame() uses for game content: a landscape point
+ * (vx,vy) lands at framebuffer column fb.xres-1-vy, row vx. */
+static void draw_touch_label(char ch, int vx, int vy, uint32_t pix, int bytes_per_pixel, int stride_bytes)
+{
+    const struct glyph3x5 *g = NULL;
+    for (unsigned int i = 0; i < sizeof(touch_font) / sizeof(touch_font[0]); i++) {
+        if (touch_font[i].c == ch) { g = &touch_font[i]; break; }
+    }
+    if (!g) return;
+
+    for (int gy = 0; gy < 5; gy++) {
+        for (int gx = 0; gx < 3; gx++) {
+            if (!((g->rows[gy] >> (2 - gx)) & 1)) continue;
+            for (int sy = 0; sy < TOUCH_LABEL_SCALE; sy++) {
+                for (int sx = 0; sx < TOUCH_LABEL_SCALE; sx++) {
+                    int lvx = vx + gx * TOUCH_LABEL_SCALE + sx;
+                    int lvy = vy + gy * TOUCH_LABEL_SCALE + sy;
+                    int fb_col = (int)fb.xres - 1 - lvy;
+                    int fb_row = lvx;
+                    if (fb_col < 0 || fb_col >= (int)fb.xres || fb_row < 0 || fb_row >= (int)fb.yres) continue;
+                    unsigned char *out = fbbuf + (size_t)fb_row * stride_bytes + (size_t)fb_col * bytes_per_pixel;
+                    for (int bi = 0; bi < bytes_per_pixel; bi++)
+                        out[bi] = (unsigned char)(pix >> (bi * 8));
+                }
+            }
+        }
+    }
+}
+
+/* Layout mirrors touch_zone_bit() in InfoNES_PadState() below: left
+ * half of the screen is the D-pad (angle-based around its own local
+ * center), right half is B (near side) / A (far side), and a strip
+ * along the top-middle is Select. */
+static void draw_touch_labels(int bytes_per_pixel, int stride_bytes)
+{
+    uint16_t r = (uint16_t)(0xFF >> (8 - fb.red.length));
+    uint16_t g = (uint16_t)(0xFF >> (8 - fb.green.length));
+    uint16_t b = (uint16_t)(0xFF >> (8 - fb.blue.length));
+    uint32_t pix = ((uint32_t)r << fb.red.offset) | ((uint32_t)g << fb.green.offset) | ((uint32_t)b << fb.blue.offset);
+    if (fb.transp.length > 0)
+        pix |= (uint32_t)((1 << fb.transp.length) - 1) << fb.transp.offset;
+
+    int glyph_w = 3 * TOUCH_LABEL_SCALE;
+    int glyph_h = 5 * TOUCH_LABEL_SCALE;
+
+    /* All D-pad/A/B labels clustered in a tight band near the bottom
+     * of the screen (large vy - "bottom" per the established vy=
+     * fb.xres-ty inversion) instead of spread across the whole
+     * height, so they sit within comfortable one-handed thumb reach.
+     * Horizontal (vx) positions are unchanged - only the vertical
+     * layout is compressed and shifted down. Select stays at the top
+     * (it's a menu-only function, not a gameplay control). */
+    int row_gap = 6;
+    int cluster_bottom = (int)fb.xres - TOUCH_LABEL_PAD;
+    int vy_row_down = cluster_bottom - glyph_h;
+    int vy_row_mid  = vy_row_down - row_gap - glyph_h;
+    int vy_row_up   = vy_row_mid - row_gap - glyph_h;
+
+    int dpad_center = (int)fb.yres / 4;
+    int dpad_left   = TOUCH_LABEL_PAD;
+    int dpad_right  = (int)fb.yres / 2 - TOUCH_LABEL_PAD - glyph_w;
+
+    int b_x = (int)fb.yres * 5 / 8 - glyph_w / 2;
+    int a_x = (int)fb.yres * 7 / 8 - glyph_w / 2;
+
+    draw_touch_label('^', dpad_center - glyph_w / 2, vy_row_up, pix, bytes_per_pixel, stride_bytes);
+    draw_touch_label('v', dpad_center - glyph_w / 2, vy_row_down, pix, bytes_per_pixel, stride_bytes);
+    draw_touch_label('<', dpad_left,  vy_row_mid, pix, bytes_per_pixel, stride_bytes);
+    draw_touch_label('>', dpad_right, vy_row_mid, pix, bytes_per_pixel, stride_bytes);
+    draw_touch_label('B', b_x, vy_row_mid, pix, bytes_per_pixel, stride_bytes);
+    draw_touch_label('A', a_x, vy_row_mid, pix, bytes_per_pixel, stride_bytes);
+    draw_touch_label('S', ((int)fb.yres - glyph_w) / 2, TOUCH_LABEL_PAD, pix, bytes_per_pixel, stride_bytes);
+}
 
 void InfoNES_LoadFrame()
 {
@@ -176,6 +303,8 @@ void InfoNES_LoadFrame()
         }
     }
 
+    draw_touch_labels(bytes_per_pixel, stride_bytes);
+
     lseek(fd_fb, 0, SEEK_SET);
     write(fd_fb, fbbuf, (size_t)fb.xres * fb.yres * bytes_per_pixel);
 
@@ -217,27 +346,22 @@ void InfoNES_LoadFrame()
 /*-------------------------------------------------------------------*/
 
 static int touch_fd = -1;
-static int touch_tx = -1, touch_ty = -1;
-static int touch_down = 0;
-static int touch_active_bit = -1;   /* which PAD1 bit is currently latched by touch, -1 = none */
 
-#define TOUCH_TX_MID 400
-#define TOUCH_TY_MID 240
-#define TOUCH_RING_KEYCODE 12
-
-#define TOUCH_SELECT_HALF_W 90
-#define TOUCH_SELECT_Y_THRESHOLD 350
-
-/* PAD1 bit layout (see InfoNES.h): A=0, B=1, Select=2, Start=3,
- * Up=4, Down=5, Left=6, Right=7. */
-#define PAD_BIT_A     0
-#define PAD_BIT_B     1
-#define PAD_BIT_SELECT 2
-#define PAD_BIT_START 3
-#define PAD_BIT_UP    4
-#define PAD_BIT_DOWN  5
-#define PAD_BIT_LEFT  6
-#define PAD_BIT_RIGHT 7
+/* Real multi-touch (evdev MT protocol B, multiple simultaneous
+ * slots/fingers - the goodix-ts controller supports this natively,
+ * it just wasn't being tracked before: an earlier version only kept
+ * one global (tx,ty,down) triple, so a second finger would silently
+ * overwrite the first's position instead of being tracked
+ * independently, making it impossible to e.g. hold a D-pad direction
+ * and press A at the same time. */
+#define MAX_TOUCH_SLOTS 5
+typedef struct {
+    int tracking_id;  /* -1 = this slot has no finger down */
+    int tx, ty;
+    int active_bit;   /* PAD1 bit latched for this finger's whole gesture, -1 = none yet */
+} touch_slot_t;
+static touch_slot_t touch_slots[MAX_TOUCH_SLOTS];
+static int touch_cur_slot = 0;
 
 static DWORD touch_pad1 = 0;
 static DWORD ring_pad1 = 0;   /* physical ring button -> Start */
@@ -246,6 +370,11 @@ static void touch_init(void)
 {
     char path[32];
     char name[64];
+
+    for (int i = 0; i < MAX_TOUCH_SLOTS; i++) {
+        touch_slots[i].tracking_id = -1;
+        touch_slots[i].active_bit = -1;
+    }
 
     for (int n = 0; n < 16; n++) {
         snprintf(path, sizeof(path), "/dev/input/event%d", n);
@@ -268,7 +397,18 @@ static void touch_init(void)
  * angle-based around its own local center. Right half is A/B. A
  * narrow top-middle strip (same geometry fbDOOM used for its
  * enter/menu-confirm zone) is Select. The physical ring button is
- * Start. */
+ * Start.
+ *
+ * No control combos are actually possible on this hardware: this
+ * touch panel's multitouch doesn't work in practice (confirmed
+ * empirically - the driver only ever reports one active slot despite
+ * speaking MT protocol B), AND the physical ring button is sensed by
+ * the same touch controller die as the screen itself (not a separate
+ * component), so holding a touch zone and pressing the ring button
+ * at the same time doesn't register both either - also confirmed
+ * empirically, after trying exactly that as a workaround. This
+ * appears to be a genuine single-point-of-contact hardware
+ * limitation of this specific controller, not fixable in software. */
 static int touch_zone_bit(int tx, int ty)
 {
     if (ty > TOUCH_SELECT_Y_THRESHOLD &&
@@ -295,28 +435,48 @@ static void touch_poll(void)
 
     while (read(touch_fd, &ev, sizeof(ev)) == (int)sizeof(ev)) {
         if (ev.type == EV_ABS) {
-            if (ev.code == ABS_MT_POSITION_X) touch_tx = ev.value;
-            else if (ev.code == ABS_MT_POSITION_Y) touch_ty = ev.value;
-        } else if (ev.type == EV_KEY && ev.code == BTN_TOUCH) {
-            touch_down = ev.value;
+            if (ev.code == ABS_MT_SLOT) {
+                touch_cur_slot = ev.value;
+                if (touch_cur_slot < 0) touch_cur_slot = 0;
+                if (touch_cur_slot >= MAX_TOUCH_SLOTS) touch_cur_slot = MAX_TOUCH_SLOTS - 1;
+            } else if (ev.code == ABS_MT_TRACKING_ID) {
+                /* -1 means this slot's finger was just lifted; any
+                 * other value marks a (possibly new) finger down in
+                 * this slot. Some controllers don't send an initial
+                 * ABS_MT_SLOT 0 before the very first touch, so slot 0
+                 * is used implicitly until the first explicit SLOT
+                 * event - same assumption the old single-touch code
+                 * made, just per-slot now. */
+                touch_slots[touch_cur_slot].tracking_id = ev.value;
+                if (ev.value < 0) touch_slots[touch_cur_slot].active_bit = -1;
+            } else if (ev.code == ABS_MT_POSITION_X) {
+                touch_slots[touch_cur_slot].tx = ev.value;
+            } else if (ev.code == ABS_MT_POSITION_Y) {
+                touch_slots[touch_cur_slot].ty = ev.value;
+            }
         } else if (ev.type == EV_KEY && ev.code == TOUCH_RING_KEYCODE) {
-            /* Same dual kernel-handler quirk fbDOOM found: this key
-             * code also feeds the console kbd layer independently,
-             * but this port never opens /dev/tty in MEDIUMRAW mode,
-             * so there's nothing to collide with here. */
             if (ev.value) ring_pad1 = (1 << PAD_BIT_START);
             else ring_pad1 = 0;
         } else if (ev.type == EV_SYN) {
-            if (touch_down && touch_active_bit < 0 && touch_tx >= 0 && touch_ty >= 0) {
-                touch_active_bit = touch_zone_bit(touch_tx, touch_ty);
-                touch_pad1 = (1 << touch_active_bit);
-            } else if (!touch_down && touch_active_bit >= 0) {
-                touch_pad1 = 0;
-                touch_active_bit = -1;
+            /* Recompute the combined pad state from every slot that
+             * currently has a finger down - each slot latches its own
+             * zone on first contact (so dragging within a zone
+             * doesn't hop to a neighboring one mid-press). */
+            DWORD combined = 0;
+            for (int i = 0; i < MAX_TOUCH_SLOTS; i++) {
+                if (touch_slots[i].tracking_id < 0) continue;
+                if (touch_slots[i].active_bit < 0)
+                    touch_slots[i].active_bit = touch_zone_bit(touch_slots[i].tx, touch_slots[i].ty);
+                combined |= (1 << touch_slots[i].active_bit);
             }
+            touch_pad1 = combined;
         }
     }
 }
+
+/* USB keyboard support (raw AT-scancode reading via /dev/tty0 in
+ * K_MEDIUMRAW mode) was tried and pulled - see the note in main().
+ * Touch and the physical ring button are the supported inputs. */
 
 /* Get a joypad state */
 void InfoNES_PadState( DWORD *pdwPad1, DWORD *pdwPad2, DWORD *pdwSystem )
@@ -472,6 +632,13 @@ int main(int argc, char **argv)
         return 1;
     }
 
+    /* USB keyboard support via /dev/tty0 + K_MEDIUMRAW was tried and
+     * pulled: it forces raw mode on whichever VT is currently active,
+     * system-wide, and testing it over SSH (with no attached physical
+     * console session, unlike how fbDOOM was normally run) correlated
+     * with the device hanging/rebooting. Not safe to keep poking at
+     * blind - touch + the physical ring button are the supported
+     * input methods for now. */
     fb_init();
     touch_init();
 

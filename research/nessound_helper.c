@@ -138,41 +138,69 @@ static void *mix_thread_fn(void *arg)
     }
     short *out = (short *)virt;
 
+    unsigned int step_fp = 0;
+
     while (running) {
+        if (step_fp == 0) step_fp = ((unsigned int)src_rate << FRAC_BITS) / dev_samplerate;
+
+        /* One lock per AO frame (not per sample) - this ring buffer
+         * has a single producer (main()'s read loop) and single
+         * consumer (this thread), so once we've snapshotted `avail`
+         * and `base` under the lock, it's safe to read ring[] freely
+         * without re-locking: the producer only ever appends ahead of
+         * what we've been told is available, never rewrites data
+         * behind our read cursor. Locking per-sample here (as an
+         * earlier version did) meant ~3x dev_ptnum lock/unlock calls
+         * every ~40ms frame - on this SoC's weak core that was enough
+         * scheduling jitter to stall the AO pacing and cause audible
+         * choppiness. */
         pthread_mutex_lock(&ring_lock);
         unsigned int avail = ring_available();
+        unsigned int base = ring_read;
         pthread_mutex_unlock(&ring_lock);
 
         for (int i = 0; i < dev_ptnum; i++) {
-            if (avail < 2) {
-                out[i] = 0;
-                continue;
-            }
-            unsigned int step_fp = ((unsigned int)src_rate << FRAC_BITS) / dev_samplerate;
             unsigned int idx0 = resample_pos_fp >> FRAC_BITS;
-            unsigned int frac = resample_pos_fp & ((1 << FRAC_BITS) - 1);
-
-            pthread_mutex_lock(&ring_lock);
-            unsigned int base = ring_read;
-            int s0 = (int)ring[(base + idx0) & (RING_SIZE - 1)] - 128;
-            int s1 = (int)ring[(base + idx0 + 1) & (RING_SIZE - 1)] - 128;
-            pthread_mutex_unlock(&ring_lock);
-
-            int interp = s0 + (((s1 - s0) * (int)frac) >> FRAC_BITS);
-            out[i] = (short)(interp * 256);
-
-            resample_pos_fp += step_fp;
-            unsigned int advance = resample_pos_fp >> FRAC_BITS;
-            resample_pos_fp &= (1 << FRAC_BITS) - 1;
-
-            pthread_mutex_lock(&ring_lock);
-            unsigned int adv = advance;
-            unsigned int can_advance = ring_available();
-            if (adv > can_advance) adv = can_advance;
-            ring_read += adv;
-            avail = ring_available();
-            pthread_mutex_unlock(&ring_lock);
+            if (idx0 + 1 >= avail) {
+                /* Underrun - not enough buffered audio for this
+                 * sample yet. Emit silence and, critically, do NOT
+                 * advance resample_pos_fp here: an earlier version
+                 * always advanced it regardless of whether real data
+                 * backed that advance, which desynced it from
+                 * ring_read (clamped separately below to what was
+                 * actually available) - the two positions would drift
+                 * apart over time, and the resampler would end up
+                 * re-reading small stale ring segments over and over,
+                 * which is what produced the "repeating beep" sound.
+                 * Leaving resample_pos_fp untouched means next frame
+                 * retries from exactly the same (still-valid) position
+                 * once more data has arrived. */
+                out[i] = 0;
+            } else {
+                unsigned int frac = resample_pos_fp & ((1 << FRAC_BITS) - 1);
+                int s0 = (int)ring[(base + idx0) & (RING_SIZE - 1)] - 128;
+                int s1 = (int)ring[(base + idx0 + 1) & (RING_SIZE - 1)] - 128;
+                int interp = s0 + (((s1 - s0) * (int)frac) >> FRAC_BITS);
+                int sample = interp * 256;
+                if (sample > 32767) sample = 32767;
+                if (sample < -32768) sample = -32768;
+                out[i] = (short)sample;
+                resample_pos_fp += step_fp;
+            }
         }
+
+        /* consumed is now guaranteed <= avail (resample_pos_fp only
+         * ever advanced past a verified-in-range idx0), modulo at
+         * most one step's worth of overshoot from the final
+         * increment - the clamp below is just a safety margin, not
+         * load-bearing the way it was before this fix. */
+        unsigned int consumed = resample_pos_fp >> FRAC_BITS;
+        resample_pos_fp &= (1 << FRAC_BITS) - 1;
+        if (consumed > avail) consumed = avail;
+
+        pthread_mutex_lock(&ring_lock);
+        ring_read += consumed;
+        pthread_mutex_unlock(&ring_lock);
 
         AUDIO_FRAME_S af;
         memset(&af, 0, sizeof(af));
