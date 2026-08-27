@@ -121,7 +121,7 @@ step below.
 ssh -p 3718 zkteco@<device-ip> "cat > /tmp/infones" < infones
 ssh -p 3718 zkteco@<device-ip> "cat > /tmp/nessound_helper" < nessound_helper
 ssh -p 3718 zkteco@<device-ip> "mkdir -p /root/nes && mv /tmp/infones /tmp/nessound_helper /root/nes/ && chmod +x /root/nes/infones /root/nes/nessound_helper"
-scp -O -p 3718 deploy/play_stop.sh deploy/resume.sh zkteco@<device-ip>:/root/nes/
+scp -O -p 3718 deploy/play_stop.sh deploy/resume.sh deploy/play_overlay.sh zkteco@<device-ip>:/root/nes/
 scp -O -p 3718 yourgame.nes zkteco@<device-ip>:/root/nes/
 ```
 
@@ -153,6 +153,35 @@ sequence inside a *single* SSH command invocation rather than across
 several separate connections, so `resume.sh` always runs even if
 something goes wrong.
 
+### Avoiding the reboot entirely: keep the stock app running
+
+The 55-60 second reboot is specifically tied to the stock app being
+*frozen* (SIGSTOP'd) - if it's left running normally instead, the
+watchdog never fires (see the fbDOOM project's `docs/WATCHDOG_AUDIT.md`
+postscript for how this was found). InfoNES can be launched that way
+too, and it'll draw directly over the live UI without disturbing it:
+
+1. On the device's own touchscreen: **Settings → Personalize**, and
+   set both **Menu Screen Timeout** and **Idle Time to Slide Show**
+   to **Disabled**. Without this, the stock app will eventually blank
+   the screen or start its slideshow, which fights with InfoNES's own
+   framebuffer writes.
+2. Navigate to any static (non-animating) screen and leave it there -
+   **Settings → System Info** works well.
+3. From there, launch InfoNES *without* freezing `main` - run
+   `deploy/play_overlay.sh` instead of `play_stop.sh`:
+   ```sh
+   cd /root/nes && ./play_overlay.sh yourgame.nes
+   ```
+   This skips the `kill -STOP` step entirely and just execs `infones`
+   directly. Since `main` is still alive and running (not stopped),
+   the watchdog has nothing to complain about - no 55-60 second
+   timer, no reboot, and no `resume.sh` needed afterward.
+
+This is the better option for actually playing rather than a quick
+test; `play_stop.sh`/`resume.sh` are still fine for short sessions
+where you don't want to touch device settings first.
+
 ## Controls
 
 - Touch, bottom-clustered for one-handed thumb reach:
@@ -174,8 +203,9 @@ something goes wrong.
 - **No input combos** - see [`docs/TOUCH_CONTROLS.md`](docs/TOUCH_CONTROLS.md).
   Practically: you can walk, jump, or run individually, but not a
   running jump.
-- The ~55-60 second reboot (same watchdog behavior as fbDOOM, see
-  that project's `docs/WATCHDOG_AUDIT.md`).
+- The ~55-60 second reboot when using `play_stop.sh` (same watchdog
+  behavior as fbDOOM) - avoidable entirely with `play_overlay.sh`
+  instead, see "Avoiding the reboot entirely" above.
 - No SRAM/battery-save persistence - games that save progress to
   cartridge SRAM (e.g. many RPGs) won't retain it across sessions.
 - No USB keyboard support (tried, pulled - see "What had to be
