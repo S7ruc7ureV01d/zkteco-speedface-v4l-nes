@@ -1,0 +1,4 @@
+*.o
+infones
+nessound_helper
+research/_start.o
